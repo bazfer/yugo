@@ -30,6 +30,15 @@ import history
 import tools
 from version import YUGO_VERSION
 
+# Momento, Fernando's own app: one file, whose only source is bazfer/momento, connector/yugo/momento.py. An image that
+# has it takes it from a pinned commit there. Without it, or without MOMENTO_URL, nothing in here changes.
+try:
+    import momento
+except Exception as e:  # noqa: BLE001 - its trouble must not keep the bot from Discord and the bus
+    momento = None
+    if getattr(e, "name", None) != "momento":
+        print(f"[momento] not loaded: {type(e).__name__}")
+
 # --- config ---
 # Env parsing goes through `_env_int` so blank values in `.env.example`
 # (the documented quick-start's `.env` template AND CI's docker smoke-gate
@@ -214,6 +223,7 @@ class ToolLoopLimitError(Exception):
 # the Discord client.
 _bus: fleet_bus.FleetBus | None = None
 _bus_task: asyncio.Task | None = None
+_momento_task: asyncio.Task | None = None
 
 
 def start_bus() -> asyncio.Task | None:
@@ -269,9 +279,14 @@ class YugoBot(commands.Bot):
     """Discord client with the fleet-bus supervisor bolted to its lifecycle."""
 
     async def setup_hook(self) -> None:
+        global _momento_task
         start_bus()
+        if momento is not None and _momento_task is None:
+            _momento_task = momento.start(ask=ask_llm, persona=PERSONA, model=MODEL)
 
     async def close(self) -> None:
+        if momento is not None:
+            await momento.stop(_momento_task)
         await stop_bus()
         await super().close()
 
@@ -289,7 +304,13 @@ _lock = asyncio.Lock()
 
 
 # --- LLM call ---
-async def ask_llm(messages: list[dict], thread_id: history.ThreadKey) -> str:
+async def ask_llm(
+    messages: list[dict],
+    thread_id: history.ThreadKey,
+    *,
+    watch=None,
+    timeout: float | None = None,
+) -> str:
     """One whole turn: complete, run any tool calls, complete again, repeat.
 
     Returns the model's final reply text. Raises on timeout, API error, empty
@@ -328,8 +349,15 @@ async def ask_llm(messages: list[dict], thread_id: history.ThreadKey) -> str:
     provenance stamped on every tool-call audit line, so an auditor can tell a
     tool call driven by a human's Discord turn from one driven by another
     bot's unauthenticated bus payload (SPEC §8).
+
+    `watch` and `timeout` are for the Momento lane alone; without them a turn is
+    what it always was. `watch.tool(call)` comes before each tool runs, and the
+    tool doesn't run if it raises. `watch.usage(response)` comes after each
+    completion. `watch.shrink(error, working)` may make `working` smaller after
+    a failed completion and then returns True: the same round is asked again.
+    `timeout` takes the place of RESPONSE_TIMEOUT.
     """
-    deadline = time.monotonic() + RESPONSE_TIMEOUT
+    deadline = time.monotonic() + (RESPONSE_TIMEOUT if timeout is None else timeout)
     # Copy defensively even though `build_messages` already returns a fresh
     # list: this function appends, and a future caller that hands it a list it
     # kept a reference to must not have it grow tool rounds behind its back.
@@ -342,20 +370,27 @@ async def ask_llm(messages: list[dict], thread_id: history.ThreadKey) -> str:
             raise asyncio.TimeoutError(
                 f"turn exceeded RESPONSE_TIMEOUT after {rounds_used} tool round(s)"
             )
-        response = await asyncio.wait_for(
-            litellm.acompletion(
-                model=MODEL,
-                # A per-round copy, not `working` itself. LiteLLM's provider
-                # transforms mutate the list they are handed — the Anthropic
-                # and Gemini ones POP the system entry, which is exactly what
-                # `test_litellm_transforms` pins them doing. One call never
-                # noticed; a loop that handed the same list over twice would
-                # lose the persona somewhere after round 1.
-                messages=[dict(m) for m in working],
-                **({"tools": TOOL_SCHEMAS} if TOOL_SCHEMAS else {}),
-            ),
-            timeout=remaining,
-        )
+        try:
+            response = await asyncio.wait_for(
+                litellm.acompletion(
+                    model=MODEL,
+                    # A per-round copy, not `working` itself. LiteLLM's provider
+                    # transforms mutate the list they are handed — the Anthropic
+                    # and Gemini ones POP the system entry, which is exactly what
+                    # `test_litellm_transforms` pins them doing. One call never
+                    # noticed; a loop that handed the same list over twice would
+                    # lose the persona somewhere after round 1.
+                    messages=[dict(m) for m in working],
+                    **({"tools": TOOL_SCHEMAS} if TOOL_SCHEMAS else {}),
+                ),
+                timeout=remaining,
+            )
+        except Exception as e:  # noqa: BLE001 - raised again unless `watch` made room
+            if watch is None or not watch.shrink(e, working):
+                raise
+            continue
+        if watch is not None:
+            watch.usage(response)
         message = response.choices[0].message
         tool_calls = getattr(message, "tool_calls", None) or []
         if not tool_calls:
@@ -385,6 +420,8 @@ async def ask_llm(messages: list[dict], thread_id: history.ThreadKey) -> str:
             )
         working.append(tools.assistant_tool_call_message(message))
         for call in tool_calls:
+            if watch is not None:
+                watch.tool(call)
             working.append(
                 await tools.run_tool_call(
                     call,
