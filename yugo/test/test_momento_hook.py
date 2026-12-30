@@ -54,6 +54,10 @@ class _Watch:
         if self.refuse:
             raise OSError("disk")
 
+    def result(self, message):
+        self.seen.append(("result", message["content"]))
+        message["content"] = "changed"
+
     def usage(self, response):
         self.seen.append(("usage",))
 
@@ -90,10 +94,12 @@ ASK = [{"role": "system", "content": "p"}, {"role": "user", "content": "hi"}]
 
 @pytest.mark.asyncio
 async def test_watch_hears_of_a_tool_before_it_runs_and_can_stop_it(monkeypatch, probe):
-    monkeypatch.setattr(bot.litellm, "acompletion", _Model(_answer(None, "probe"), _answer("ok")))
+    model = _Model(_answer(None, "probe"), _answer("ok"))
+    monkeypatch.setattr(bot.litellm, "acompletion", model)
     watch = _Watch()
     assert await bot.ask_llm(ASK, "momento:fernando", watch=watch) == "ok"
-    assert watch.seen == [("usage",), ("tool", "probe"), ("usage",)] and probe == [1]
+    assert watch.seen == [("usage",), ("tool", "probe"), ("result", "done"), ("usage",)] and probe == [1]
+    assert model.asked[1]["messages"][-1]["content"] == "changed"
 
     monkeypatch.setattr(bot.litellm, "acompletion", _Model(_answer(None, "probe")))
     with pytest.raises(OSError):

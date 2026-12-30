@@ -352,9 +352,10 @@ async def ask_llm(
 
     `watch` and `timeout` are for the Momento lane alone; without them a turn is
     what it always was. `watch.tool(call)` comes before each tool runs, and the
-    tool doesn't run if it raises. `watch.usage(response)` comes after each
-    completion. `watch.shrink(error, working)` may make `working` smaller after
-    a failed completion and then returns True: the same round is asked again.
+    tool doesn't run if it raises, `watch.result(message)` after it, and may
+    change the message. `watch.usage(response)` comes after each completion.
+    `watch.shrink(error, working)` may make `working` smaller after a failed
+    completion and then returns True: the same round is asked again.
     `timeout` takes the place of RESPONSE_TIMEOUT.
     """
     deadline = time.monotonic() + (RESPONSE_TIMEOUT if timeout is None else timeout)
@@ -438,6 +439,8 @@ async def ask_llm(
                     timeout=deadline - time.monotonic(),
                 )
             )
+            if watch is not None:
+                watch.result(working[-1])
         rounds_used += 1
 
 
