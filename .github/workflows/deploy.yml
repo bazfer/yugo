@@ -64,16 +64,22 @@ jobs:
       - name: Deploy chis
         run: bash scripts/deploy.sh chis "${{ github.sha }}"
 
-      # ion deploys last — same rationale as ohm in codex-container: reviewer
-      # state is sensitive to interruption.
-      - name: Deploy ion
-        run: bash scripts/deploy.sh ion "${{ github.sha }}"
+      # ION IS NOT DEPLOYED FROM HERE (2026-12-30). Ion runs from
+      # /home/deet/bots/ion/run-ion.sh with `docker run`, and he is joining
+      # Momento: an image with momento.py on top, the momento_default network,
+      # a mounted Momento key and MOMENTO_* env. bots/ion/compose.yml knows none
+      # of that, so a deploy from here would silently take him out of Momento
+      # (notes to him would wait forever, with no error). Turn this step back on
+      # only together with a compose.yml that carries all of it.
+      # - name: Deploy ion
+      #   run: bash scripts/deploy.sh ion "${{ github.sha }}"
 
       - name: Drift gate — assert all containers at deployed SHA
         env:
           # coordinator's container name is yugo-coordinator (set by compose.yml
           # container_name:). drift-check.sh uses docker inspect <name> directly.
-          BOTS: yugo-coordinator chis ion
+          # ion is out of the deploy (see above), so he is out of the gate too.
+          BOTS: yugo-coordinator chis
         run: bash scripts/drift-check.sh
 
       # Handoff: if HEAD moved while this run was deploying, dispatch a fresh
